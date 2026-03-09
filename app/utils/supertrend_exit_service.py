@@ -51,9 +51,15 @@ class SupertrendExitService:
         self.scheduler = BackgroundScheduler(timezone=pytz.timezone('Asia/Kolkata'))
         self.is_running = False
         self.monitoring_strategies = {}  # strategy_id -> last_check_time
+        self.flask_app = None  # Store Flask app reference instead of creating new one
         self._initialized = True
 
         logger.debug("Supertrend Exit Service initialized")
+
+    def set_flask_app(self, app):
+        """Store Flask app instance for use in background thread"""
+        self.flask_app = app
+        logger.debug("Flask app instance registered with Supertrend Exit Service")
 
     def start_service(self):
         """Start the background service"""
@@ -99,10 +105,13 @@ class SupertrendExitService:
         cycle_id = str(uuid.uuid4())[:8]  # Unique ID for this execution cycle
 
         try:
-            from app import create_app
+            # Use stored Flask app, or create one if not set (fallback)
+            if self.flask_app:
+                app = self.flask_app
+            else:
+                from app import create_app
+                app = create_app()
 
-            # Create Flask app context
-            app = create_app()
             with app.app_context():
                 from app import db
 
@@ -204,6 +213,7 @@ class SupertrendExitService:
         Determine if this is a candle close time for the strategy's timeframe.
         Called at :00 seconds of each minute via cron trigger.
 
+        For 1m: checks every minute
         For 3m: checks at :00, :03, :06, :09, :12, :15, :18, :21, :24, :27, :30, etc.
         For 5m: checks at :00, :05, :10, :15, :20, :25, :30, :35, :40, :45, :50, :55
         For 10m: checks at :00, :10, :20, :30, :40, :50
@@ -214,6 +224,7 @@ class SupertrendExitService:
 
         # Map timeframe to minutes
         timeframe_minutes = {
+            '1m': 1,
             '3m': 3,
             '5m': 5,
             '10m': 10,
@@ -768,16 +779,17 @@ class SupertrendExitService:
                                 if not response:
                                     response = {'status': 'error', 'message': f'API error after {max_retries} retries'}
 
-                        # Re-fetch execution with lock to update order ID
-                        execution = StrategyExecution.query.with_for_update(nowait=False).get(exec_id)
+                        # Re-fetch execution to update
+                        execution = StrategyExecution.query.get(exec_id)
 
                         if response and response.get('status') == 'success':
                             order_id = response.get('orderid')
 
-                            # Update with the actual order ID
+                            # Update with the actual order ID and mark as exited immediately
                             execution.exit_order_id = order_id
-                            execution.broker_order_status = 'open'
-                            db.session.commit()  # Commit each execution to release row lock
+                            execution.status = 'exited'
+                            execution.broker_order_status = 'complete'
+                            db.session.commit()
                             success_count += 1
 
                             # Add exit order to polling queue

@@ -288,8 +288,9 @@ class StrategyExecutor:
                     print(f"[MAIN SESSION] Fresh leg query: {fresh_leg}, is_executed={fresh_leg.is_executed if fresh_leg else 'N/A'}")
                     logger.debug(f"[MAIN SESSION] Fresh leg query result: {fresh_leg}, is_executed={fresh_leg.is_executed if fresh_leg else 'N/A'}")
                     if fresh_leg and not fresh_leg.is_executed:
-                        fresh_leg.is_executed = True
-                        db.session.commit()
+                        with self.lock:
+                            fresh_leg.is_executed = True
+                            db.session.commit()
                         print(f"[MAIN SESSION] Leg {leg.leg_number} marked as is_executed=True - COMMITTED")
                         logger.debug(f"[MAIN SESSION] Leg {leg.leg_number} marked as is_executed=True")
                     elif fresh_leg and fresh_leg.is_executed:
@@ -377,7 +378,8 @@ class StrategyExecutor:
             strategy.trailing_sl_peak_pnl = 0.0  # Start at 0, will be updated by risk manager
             strategy.trailing_sl_trigger_pnl = initial_stop_pnl  # Current stop = initial stop at start
 
-            db.session.commit()
+            with self.lock:
+                db.session.commit()
 
             logger.info(f"[TSL INIT] Strategy {strategy.name}: Initial Stop={initial_stop_pnl:.2f}, "
                        f"Entry Value={entry_value:.2f}, Type={trailing_type}, Value={trailing_value}")
@@ -392,14 +394,14 @@ class StrategyExecutor:
         Execute a single leg across all accounts (called in parallel with other legs)
         Greenlet-safe version that appends to shared results list
         """
+        import time as time_module
+        leg_start = time_module.time()
+        print(f"[LEG {leg.leg_number} THREAD] STARTED: {leg.instrument} {leg.action} {leg.option_type if leg.product_type == 'options' else ''}", flush=True)
+
         try:
-            # Create fresh app context for this thread (similar to _monitor_exit_conditions)
-            from app import create_app
-            app = create_app()
+            app = self.app
 
             with app.app_context():
-                logger.debug(f"[LEG {leg.leg_number}] [STARTING] Starting parallel execution")
-
                 # Reuse existing _execute_leg logic
                 leg_results = self._execute_leg(leg)
 
@@ -407,9 +409,12 @@ class StrategyExecutor:
                 with results_lock:
                     results.extend(leg_results)
 
-                logger.debug(f"[LEG {leg.leg_number}] [COMPLETED] Completed: {len(leg_results)} orders")
+                leg_duration = time_module.time() - leg_start
+                print(f"[LEG {leg.leg_number} THREAD] COMPLETED: {len(leg_results)} orders in {leg_duration:.2f}s", flush=True)
 
         except Exception as e:
+            leg_duration = time_module.time() - leg_start
+            print(f"[LEG {leg.leg_number} THREAD] ERROR after {leg_duration:.2f}s: {e}", flush=True)
             logger.error(f"[LEG {leg.leg_number}] [ERROR] Error: {e}", exc_info=True)
             with results_lock:
                 results.append({
@@ -420,12 +425,15 @@ class StrategyExecutor:
 
     def _execute_leg(self, leg: StrategyLeg) -> List[Dict[str, Any]]:
         """Execute a strategy leg across all accounts"""
+        import time as _t
+        _leg_t0 = _t.time()
         print(f"[LEG DEBUG] Executing leg {leg.leg_number}: {leg.instrument} {leg.product_type} "
               f"{leg.option_type} strike_selection={leg.strike_selection} offset={leg.strike_offset}")
         results = []
 
         # Build symbol based on leg configuration
         symbol = self._build_symbol(leg)
+        print(f"[TIMING] Leg {leg.leg_number} symbol build: {_t.time() - _leg_t0:.2f}s -> {symbol}")
 
         if not symbol:
             logger.error(f"Failed to build symbol for leg {leg.leg_number}")
@@ -440,7 +448,9 @@ class StrategyExecutor:
         logger.debug(f"Built symbol: {symbol} on exchange: {exchange}")
 
         # Calculate quantity per account (will be calculated per account if margin calculator is enabled)
+        _qty_t0 = _t.time()
         base_quantity = self._calculate_quantity(leg, len(self.accounts))
+        print(f"[TIMING] Leg {leg.leg_number} base qty calc: {_t.time() - _qty_t0:.2f}s -> qty={base_quantity}")
 
         if base_quantity <= 0 and not self.use_margin_calculator:
             logger.error(f"Invalid quantity calculated for leg {leg.leg_number}: {base_quantity}")
@@ -459,7 +469,27 @@ class StrategyExecutor:
         logger.debug(f"Executing leg {leg.leg_number} on {len(self.accounts)} accounts: {[a.account_name for a in self.accounts]}")
         print(f"[EXECUTE] Leg {leg.leg_number}: Processing {len(self.accounts)} accounts in batches of {BATCH_SIZE}")
 
-        # First, prepare all accounts with their quantities
+        # Pre-fetch margins for ALL accounts in parallel before calculating quantities
+        # This avoids sequential client.funds() API calls (5 accounts × 500ms = 2.5s → 500ms)
+        if self.use_margin_calculator:
+            import concurrent.futures
+            accounts_needing_margin = [a for a in self.accounts if a.id not in self.account_margins]
+            if accounts_needing_margin:
+                print(f"[MARGIN PRE-FETCH] Fetching margins for {len(accounts_needing_margin)} accounts in parallel...")
+                app = self.app
+
+                def fetch_margin(acct):
+                    with app.app_context():
+                        return acct.id, self._get_margin_for_account(acct)
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(accounts_needing_margin))) as executor:
+                    for acct_id, margin in executor.map(fetch_margin, accounts_needing_margin):
+                        self.account_margins[acct_id] = margin
+
+                print(f"[MARGIN PRE-FETCH] Done - all margins cached")
+
+        # Prepare all accounts with their quantities (now uses cached margins, no API calls)
+        _prep_t0 = _t.time()
         for account in self.accounts:
             # Calculate quantity for this specific account if using margin calculator
             if self.use_margin_calculator:
@@ -478,6 +508,8 @@ class StrategyExecutor:
                 quantity = base_quantity
 
             accounts_to_process.append((account, quantity))
+
+        print(f"[TIMING] Leg {leg.leg_number} account prep: {_t.time() - _prep_t0:.2f}s -> {len(accounts_to_process)} accounts ready")
 
         # Process accounts in batches
         total_accounts = len(accounts_to_process)
@@ -515,9 +547,7 @@ class StrategyExecutor:
 
             logger.debug(f"[BATCH {batch_num}] Completed. Total results so far: {len(results)}")
 
-            # Small delay between batches to let DB settle
-            if batch_end < total_accounts:
-                sleep(0.2)
+            # No delay between batches - PostgreSQL handles concurrent writes fine
 
         logger.debug(f"All {batch_num} batches completed for leg {leg.leg_number}. Total results: {len(results)}")
 
@@ -597,7 +627,6 @@ class StrategyExecutor:
                     )
                     thread.start()
                     retry_threads.append(thread)
-                    sleep(0.5)  # Stagger retries
 
                 # Wait for retry threads
                 for thread in retry_threads:
@@ -624,39 +653,111 @@ class StrategyExecutor:
         for failed in failed_orders:
             logger.error(f"[FINAL FAILURE] Order failed on {failed.get('account', 'unknown')}: {failed.get('error', 'unknown error')}")
 
-        # Note: is_executed=True is now set in the MAIN session after all threads complete
-        # This thread-level attempt is kept as a backup but may fail due to session conflicts
+        # BATCH COMMIT: Create all execution records in ONE thread, ONE commit
+        # This eliminates SQLite write lock contention between parallel threads.
+        # Threads only return data (dicts) - all DB writes happen here sequentially.
+        execution_map = {}  # account_name -> StrategyExecution object (for poller)
+        records_to_commit = []
+
+        for result in results:
+            # Only process results that have DB data (skip skipped/error without account_id)
+            if 'account_id' not in result:
+                continue
+
+            if result.get('status') in ['pending', 'success']:
+                execution = StrategyExecution(
+                    strategy_id=self.strategy.id,
+                    account_id=result['account_id'],
+                    leg_id=result['leg_id'],
+                    order_id=result.get('order_id'),
+                    symbol=result['symbol'],
+                    exchange=result['exchange'],
+                    quantity=result['quantity'],
+                    product=result.get('product', 'MIS'),
+                    status='pending',
+                    broker_order_status='open',
+                    entry_time=result.get('entry_time', datetime.utcnow()),
+                    entry_price=leg.limit_price if leg.order_type == 'LIMIT' and leg.limit_price else None
+                )
+                db.session.add(execution)
+                records_to_commit.append(execution)
+                execution_map[result['account']] = (execution, result)
+
+            elif result.get('status') in ['failed', 'error'] and result.get('account_id'):
+                failed_execution = StrategyExecution(
+                    strategy_id=self.strategy.id,
+                    account_id=result['account_id'],
+                    leg_id=result.get('leg_id', leg.id),
+                    order_id=None,
+                    symbol=result.get('symbol', ''),
+                    exchange=result.get('exchange', ''),
+                    quantity=result.get('quantity', 0),
+                    product=result.get('product', 'MIS'),
+                    status='failed',
+                    broker_order_status='rejected',
+                    entry_time=result.get('entry_time', datetime.utcnow()),
+                    entry_price=None,
+                    error_message=result.get('error_message', result.get('error', ''))[:500]
+                )
+                db.session.add(failed_execution)
+                records_to_commit.append(failed_execution)
+
+        # Mark leg as executed if we have any successful orders
         if successful_orders:
-            try:
-                # Try to mark leg as executed in thread session (backup, main session handles this)
-                leg.is_executed = True
-                db.session.commit()
-                logger.debug(f"Leg {leg.leg_number} marked as executed (thread session - backup)")
-            except Exception as e:
-                # This is expected to fail sometimes due to session conflicts
-                # The main session commit after threads complete will handle it
-                logger.debug(f"Thread session commit for leg {leg.leg_number} failed (expected): {e}")
-                db.session.rollback()
+            leg.is_executed = True
+
+        # Single commit for ALL execution records + leg status
+        if records_to_commit or successful_orders:
+            max_retries = 3
+            for attempt in range(max_retries):
+                try:
+                    db.session.commit()
+                    print(f"[BATCH COMMIT] Leg {leg.leg_number}: committed {len(records_to_commit)} execution records", flush=True)
+                    logger.debug(f"[BATCH COMMIT] Leg {leg.leg_number}: {len(records_to_commit)} records committed")
+                    break
+                except Exception as commit_error:
+                    db.session.rollback()
+                    if attempt < max_retries - 1:
+                        wait_time = 1.0 * (attempt + 1)
+                        print(f"[BATCH RETRY] Leg {leg.leg_number}: commit error, retry {attempt + 1}/{max_retries} in {wait_time:.1f}s - {commit_error}", flush=True)
+                        sleep(wait_time)
+                        # Re-add all records after rollback
+                        for record in records_to_commit:
+                            db.session.add(record)
+                        if successful_orders:
+                            leg.is_executed = True
+                    else:
+                        logger.error(f"[BATCH FAILED] Leg {leg.leg_number}: commit failed after {max_retries} retries: {commit_error}")
+                        print(f"[BATCH FAILED] Leg {leg.leg_number}: commit failed after {max_retries} retries: {commit_error}", flush=True)
+
+        # Start background poller for each committed execution
+        for account_name, (execution, result) in execution_map.items():
+            if execution.id is not None:
+                account_obj = result.get('_account_obj')
+                order_id = result.get('order_id')
+                if account_obj and order_id:
+                    order_status_poller.add_order(
+                        execution_id=execution.id,
+                        account=account_obj,
+                        order_id=order_id,
+                        strategy_name=self.strategy.name
+                    )
+                    print(f"[POLLER] Started polling for {account_name}: execution_id={execution.id}, order_id={order_id}", flush=True)
+            else:
+                logger.error(f"[DB ERROR] Execution ID is None for {account_name} after batch commit")
 
         return results
 
     def _execute_on_account(self, account: TradingAccount, leg: StrategyLeg,
                            symbol: str, exchange: str, quantity: int, results: List, thread_index: int):
         """Execute order on a specific account"""
-        # Add staggered delay based on thread index to prevent OpenAlgo race condition
-        # Each thread waits: index * 300ms (0ms, 300ms, 600ms, 900ms, ...)
-        # This GUARANTEES threads never hit OpenAlgo at the same time
-        delay = thread_index * 0.3
-        if delay > 0:
-            sleep(delay)
-            logger.debug(f"[TASK {thread_index}] Waited {delay:.2f}s to prevent race condition")
+        import time as time_module
+        thread_start = time_module.time()
 
         account_name = account.account_name
-        logger.debug(f"[THREAD START] Executing leg {leg.leg_number} on account {account_name}: {symbol} {leg.action} qty={quantity}")
+        print(f"[THREAD {thread_index}] Leg {leg.leg_number}, account={account_name}: STARTED - {symbol} {leg.action} qty={quantity}", flush=True)
 
-        # Create fresh app context for this thread to avoid session conflicts
-        from app import create_app
-        app = create_app()
+        app = self.app
 
         with app.app_context():
             try:
@@ -686,12 +787,32 @@ class StrategyExecutor:
                     order_params['price_type'] = 'MARKET'
 
                 elif leg.order_type == 'LIMIT':
-                    # Simple LIMIT order
                     order_params['price_type'] = 'LIMIT'
-                    if leg.limit_price:
-                        order_params['price'] = leg.limit_price
+                    if leg.limit_price and float(leg.limit_price) > 0:
+                        # Send price as string to match OpenAlgo API format
+                        order_params['price'] = str(leg.limit_price)
+                        order_params['trigger_price'] = "0"
+                        order_params['disclosed_quantity'] = "0"
+                    else:
+                        error_msg = f"LIMIT order requires a valid price but limit_price is {leg.limit_price}"
+                        logger.error(f"[ORDER ERROR] Leg {leg.leg_number}, account={account_name}: {error_msg}")
+                        print(f"[ORDER ERROR] Leg {leg.leg_number}, account={account_name}: {error_msg}", flush=True)
+                        results.append({
+                            'account': account_name,
+                            'account_id': account_id,
+                            'leg_id': leg.id,
+                            'symbol': symbol,
+                            'exchange': exchange,
+                            'quantity': quantity,
+                            'product': self.strategy.product_order_type or 'MIS',
+                            'status': 'failed',
+                            'error_message': error_msg,
+                            'entry_time': datetime.utcnow()
+                        })
+                        return
 
-                print(f"[ORDER PARAMS] Placing order for {account_name}: {order_params}")
+                import time as time_module
+                print(f"[ORDER PARAMS] Placing order for {account_name}: {order_params}", flush=True)
                 logger.debug(f"Order params: {order_params}")
 
                 # Place order with freeze quantity check and retry logic for reliability
@@ -705,12 +826,15 @@ class StrategyExecutor:
                 for attempt in range(max_retries):
                     try:
                         # Use freeze-aware order placement
+                        api_start = time_module.time()
+                        print(f"[ORDER API CALL] Leg {leg.leg_number}, account={account_name}, symbol={symbol}, attempt={attempt + 1}/{max_retries}, calling OpenAlgo...", flush=True)
                         response = place_order_with_freeze_check(
                             client=client,
                             user_id=self.strategy.user_id,
                             **order_params
                         )
-                        print(f"[ORDER RESPONSE] Attempt {attempt + 1}: {response}")
+                        api_duration = time_module.time() - api_start
+                        print(f"[ORDER RESPONSE] Leg {leg.leg_number}, account={account_name}, attempt={attempt + 1}, duration={api_duration:.2f}s, response={response}", flush=True)
 
                         # If we got a response, break the retry loop
                         if response and isinstance(response, dict):
@@ -734,131 +858,61 @@ class StrategyExecutor:
 
                 if response.get('status') == 'success':
                     order_id = response.get('orderid')
-
-                    # PHASE 2: Save as 'pending' immediately, no blocking wait!
-                    # Background poller will update status asynchronously
                     logger.debug(f"[ORDER PLACED] Order ID: {order_id} for {symbol} on {account_name} (will poll status)")
 
-                    # IMPORTANT: Do NOT pre-set entry_price to limit_price
-                    # The actual execution price may differ (e.g., LIMIT converts to MARKET)
-                    # Always let the poller fetch the real average_price from broker
-                    initial_entry_price = None
+                    # NO DB WRITES HERE - threads only return data
+                    # DB commits happen in _execute_leg after ALL threads complete
+                    # This avoids SQLite write lock contention between parallel threads
+                    results.append({
+                        'account': account_name,
+                        'account_id': account_id,
+                        'symbol': symbol,
+                        'exchange': exchange,
+                        'quantity': quantity,
+                        'order_id': order_id,
+                        'status': 'pending',
+                        'message': 'Order placed, checking status in background',
+                        'order_status': 'open',
+                        'leg': leg.leg_number,
+                        'leg_id': leg.id,
+                        'product': self.strategy.product_order_type or 'MIS',
+                        'entry_time': datetime.utcnow(),
+                        '_account_obj': account,  # For poller registration
+                    })
 
-                    # Create execution record (already in app context from _execute_leg_parallel)
-                    execution = StrategyExecution(
-                        strategy_id=self.strategy.id,
-                        account_id=account_id,
-                        leg_id=leg.id,
-                        order_id=order_id,
-                        symbol=symbol,
-                        exchange=exchange,
-                        quantity=quantity,
-                        product=self.strategy.product_order_type or 'MIS',  # MIS, NRML, CNC
-                        status='pending',  # Will be updated by background poller
-                        broker_order_status='open',  # Assume open until poller updates
-                        entry_time=datetime.utcnow(),
-                        entry_price=initial_entry_price  # Set to limit price for LIMIT orders, None for MARKET
-                    )
-
-                    with self.lock:
-                        db.session.add(execution)
-
-                        # Note: leg.is_executed is set in main session after all threads complete
-                        # This avoids session conflicts between threads
-
-                        # Retry commit with exponential backoff for SQLite locks
-                        max_retries = 5
-                        for attempt in range(max_retries):
-                            try:
-                                db.session.commit()
-                                break
-                            except Exception as commit_error:
-                                if attempt < max_retries - 1:
-                                    import time as time_sleep
-                                    db.session.rollback()
-                                    wait_time = 0.1 * (2 ** attempt)  # Exponential backoff: 0.1, 0.2, 0.4, 0.8, 1.6 seconds
-                                    logger.debug(f"DB locked, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})")
-                                    time_sleep.sleep(wait_time)
-                                else:
-                                    logger.error(f"Failed to commit after {max_retries} attempts: {commit_error}")
-                                    db.session.rollback()
-                                    raise
-
-                        # PHASE 2: Add order to background poller for status tracking
-                        order_status_poller.add_order(
-                            execution_id=execution.id,
-                            account=account,
-                            order_id=order_id,
-                            strategy_name=self.strategy.name
-                        )
-
-                        # Report as pending - background poller will update status
-                        results.append({
-                            'account': account_name,
-                            'symbol': symbol,
-                            'order_id': order_id,
-                            'status': 'pending',
-                            'message': 'Order placed, checking status in background',
-                            'order_status': 'open',
-                            'leg': leg.leg_number
-                        })
-
-                        logger.debug(f"[THREAD SUCCESS] Leg {leg.leg_number} order placed on {account_name}, order_id: {order_id} (polling in background)")
+                    print(f"[THREAD SUCCESS] Leg {leg.leg_number}, account={account_name}: order_id={order_id}", flush=True)
 
                 else:
-                    # Order failed - create execution record for visibility and tracking
+                    # Order failed
                     error_msg = response.get('message', 'Order placement failed')
                     logger.error(f"[THREAD FAILED] Leg {leg.leg_number} failed on {account_name}: {error_msg}")
 
-                    # Create execution record for failed order (for tracking and visibility)
-                    try:
-                        failed_execution = StrategyExecution(
-                            strategy_id=self.strategy.id,
-                            account_id=account_id,
-                            leg_id=leg.id,
-                            order_id=None,  # No order ID since it failed
-                            symbol=symbol,
-                            exchange=exchange,
-                            quantity=quantity,
-                            status='failed',
-                            broker_order_status='rejected',  # Mark as rejected since order didn't go through
-                            entry_time=datetime.utcnow(),
-                            entry_price=None,
-                            error_message=error_msg[:500]  # Store error (truncate if too long)
-                        )
-
-                        with self.lock:
-                            db.session.add(failed_execution)
-                            # Try to commit, but don't fail if it doesn't work
-                            try:
-                                db.session.commit()
-                                logger.debug(f"[FAILED ORDER TRACKED] Created execution record for failed order on {account_name}")
-                            except Exception as commit_error:
-                                logger.warning(f"Could not commit failed execution record: {commit_error}")
-                                db.session.rollback()
-
-                    except Exception as tracking_error:
-                        logger.warning(f"Could not create tracking record for failed order: {tracking_error}")
-
-                    with self.lock:
-                        results.append({
-                            'account': account_name,
-                            'symbol': symbol,
-                            'status': 'failed',
-                            'error': error_msg,
-                            'leg': leg.leg_number
-                        })
+                    # NO DB WRITES HERE - batch commit in _execute_leg
+                    results.append({
+                        'account': account_name,
+                        'account_id': account_id,
+                        'symbol': symbol,
+                        'exchange': exchange,
+                        'quantity': quantity,
+                        'status': 'failed',
+                        'error': error_msg,
+                        'error_message': error_msg[:500],
+                        'leg': leg.leg_number,
+                        'leg_id': leg.id,
+                        'product': self.strategy.product_order_type or 'MIS',
+                        'entry_time': datetime.utcnow(),
+                    })
 
             except Exception as e:
                 logger.error(f"[THREAD ERROR] Error executing leg {leg.leg_number} on account {account_name}: {e}", exc_info=True)
-                with self.lock:
-                    results.append({
-                        'account': account_name if 'account_name' in locals() else 'unknown',
-                        'symbol': symbol,
-                        'status': 'error',
-                        'error': str(e),
-                        'leg': leg.leg_number
-                    })
+                print(f"[THREAD ERROR] Leg {leg.leg_number}, account={account_name if 'account_name' in locals() else 'unknown'}: {e}", flush=True)
+                results.append({
+                    'account': account_name if 'account_name' in locals() else 'unknown',
+                    'symbol': symbol,
+                    'status': 'error',
+                    'error': str(e),
+                    'leg': leg.leg_number
+                })
 
         logger.debug(f"[THREAD END] Completed execution for leg {leg.leg_number} on account {account_name}")
 
@@ -2071,10 +2125,8 @@ class StrategyExecutor:
     def _monitor_exit_conditions(self, execution_id: int):
         """Monitor position for exit conditions using real-time WebSocket data"""
         import time as time_module
-        from app import create_app
 
-        # Create new app context for this thread
-        app = create_app()
+        app = self.app
         with app.app_context():
             # Query execution fresh in this thread's context
             execution = StrategyExecution.query.get(execution_id)
@@ -2352,11 +2404,11 @@ class StrategyExecutor:
                     exit_avg_price = order_data.get('average_price')
                     execution.broker_order_status = order_data.get('order_status')  # OpenAlgo API returns 'order_status' not 'status'
 
-                    # If exit price is missing/zero, wait 3 seconds and re-fetch
+                    # If exit price is missing/zero, wait 1 second and re-fetch
                     if not exit_avg_price or exit_avg_price == 0:
-                        logger.warning(f"[EXIT] Exit price missing for {execution.symbol}, waiting 3s to re-fetch...")
+                        logger.warning(f"[EXIT] Exit price missing for {execution.symbol}, waiting 1s to re-fetch...")
                         import time as time_sleep
-                        time_sleep.sleep(3)
+                        time_sleep.sleep(1)
 
                         retry_response = client.orderstatus(
                             order_id=exit_order_id,
@@ -2442,10 +2494,6 @@ class StrategyExecutor:
         def exit_position_worker(execution, thread_index, retry_attempt=0):
             """Worker to exit a single position with retry mechanism"""
             try:
-                # Staggered delay to prevent race conditions
-                if thread_index > 0 and retry_attempt == 0:
-                    sleep(thread_index * 0.3)
-
                 account = execution.account
                 if not account:
                     raise Exception("No account associated with execution")
@@ -2516,10 +2564,6 @@ class StrategyExecutor:
                     thread.join(timeout=THREAD_TIMEOUT)
                     if thread.is_alive():
                         logger.error(f"[EXIT TIMEOUT] Thread {thread.name} still running after {THREAD_TIMEOUT}s")
-
-                # Small delay between batches
-                if batch_end < total:
-                    sleep(0.2)
 
         # PHASE 1: Close SELL positions first (BUY close orders)
         if sell_positions:
@@ -2611,7 +2655,6 @@ class StrategyExecutor:
 
                 # Check which ones succeeded now
                 failed_results = [r for r in results if r.get('status') == 'error']
-                sleep(0.5)
 
         return results
 
@@ -2693,8 +2736,8 @@ class StrategyExecutor:
                     # Get the exit order ID
                     exit_order_id = response.get('orderid')
 
-                    # Re-fetch execution with lock to update
-                    execution = StrategyExecution.query.with_for_update(nowait=False).get(exec_id)
+                    # Re-fetch execution to update
+                    execution = StrategyExecution.query.get(exec_id)
 
                     # Update with actual exit order ID
                     execution.exit_order_id = exit_order_id
@@ -2714,8 +2757,8 @@ class StrategyExecutor:
 
                         # If exit price is missing/zero, wait and re-fetch
                         if not exit_avg_price or exit_avg_price == 0:
-                            logger.warning(f"[EXIT] Exit price missing for {exec_symbol}, waiting 3s to re-fetch...")
-                            sleep(3)
+                            logger.warning(f"[EXIT] Exit price missing for {exec_symbol}, waiting 1s to re-fetch...")
+                            sleep(1)
 
                             retry_response = client.orderstatus(
                                 order_id=exit_order_id,
@@ -2753,7 +2796,7 @@ class StrategyExecutor:
 
         # RELIABILITY FIX: Revert status to 'entered' so retry can pick it up
         try:
-            execution = StrategyExecution.query.with_for_update(nowait=False).get(exec_id)
+            execution = StrategyExecution.query.get(exec_id)
             if execution and execution.status == 'exit_pending' and not execution.exit_order_id:
                 execution.status = 'entered'
                 execution.exit_reason = f"failed: after {max_retries} attempts"

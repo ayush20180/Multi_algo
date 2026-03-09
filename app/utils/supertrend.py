@@ -1,14 +1,14 @@
 """
 Supertrend Indicator Module
-Uses TA-Lib ATR with Pine Script logic for TradingView compatibility
+Uses OpenAlgo's ta.supertrend which matches TradingView/Pine Script exactly
 
 Direction convention (matching Pine Script/TradingView):
-    - direction = -1: Bullish (Up direction, green) - price above supertrend (lower band)
-    - direction = 1: Bearish (Down direction, red) - price below supertrend (upper band)
+    - direction = -1: Bullish (Up direction, green) - price above supertrend
+    - direction = 1: Bearish (Down direction, red) - price below supertrend
+    - direction = 0/NaN: No signal (warmup period)
 """
 import numpy as np
 import pandas as pd
-import talib
 import logging
 
 logger = logging.getLogger(__name__)
@@ -16,7 +16,8 @@ logger = logging.getLogger(__name__)
 
 def calculate_supertrend(high, low, close, period=7, multiplier=3):
     """
-    Calculate Supertrend indicator matching TradingView Pine Script
+    Calculate Supertrend indicator using OpenAlgo's ta.supertrend
+    which matches TradingView/Pine Script exactly
 
     Args:
         high: High price array (numpy array or pandas Series)
@@ -27,119 +28,73 @@ def calculate_supertrend(high, low, close, period=7, multiplier=3):
 
     Returns:
         Tuple of (trend, direction, long, short)
-        - trend: Supertrend line values
-        - direction: -1 for bullish (green/up), 1 for bearish (red/down)
+        - trend: Supertrend line values (numpy array)
+        - direction: 0 for no signal, -1 for bullish, 1 for bearish (numpy int32 array)
         - long: Long (support) line - visible when bullish
         - short: Short (resistance) line - visible when bearish
     """
     try:
-        # Convert to numpy arrays if needed
-        if hasattr(high, 'values'):
-            high = high.values.astype(np.float64)
-        else:
-            high = np.asarray(high, dtype=np.float64)
+        from openalgo import ta
 
-        if hasattr(low, 'values'):
-            low = low.values.astype(np.float64)
-        else:
-            low = np.asarray(low, dtype=np.float64)
+        # Create DataFrame for easy calculation
+        df = pd.DataFrame({
+            'high': high,
+            'low': low,
+            'close': close
+        })
 
-        if hasattr(close, 'values'):
-            close = close.values.astype(np.float64)
-        else:
-            close = np.asarray(close, dtype=np.float64)
+        # Use OpenAlgo's ta.supertrend - matches TradingView exactly
+        df['supertrend'], df['direction'] = ta.supertrend(
+            df['high'], df['low'], df['close'],
+            period=period, multiplier=multiplier
+        )
 
-        n = len(close)
+        # Convert to numpy arrays
+        trend = df['supertrend'].values
+        direction_raw = df['direction'].values
 
-        # Calculate ATR using TA-Lib (Wilder's smoothing)
-        atr = talib.ATR(high, low, close, period)
+        # Convert direction: NaN -> 0, keep -1 and 1
+        direction = np.zeros(len(direction_raw), dtype=np.int32)
+        for i in range(len(direction_raw)):
+            if pd.isna(direction_raw[i]):
+                direction[i] = 0  # No signal (warmup)
+            else:
+                direction[i] = int(direction_raw[i])
 
-        # Calculate basic bands (src = hl2 in Pine Script)
-        hl_avg = (high + low) / 2.0
-        upper_band = hl_avg + multiplier * atr
-        lower_band = hl_avg - multiplier * atr
+        # Create long/short arrays for compatibility
+        n = len(trend)
+        long = np.full(n, np.nan)
+        short = np.full(n, np.nan)
 
-        # Initialize arrays
-        final_upper = np.full(n, np.nan)
-        final_lower = np.full(n, np.nan)
-        supertrend = np.full(n, np.nan)
-        direction = np.full(n, np.nan)
-        long_line = np.full(n, np.nan)
-        short_line = np.full(n, np.nan)
-
-        # Find first valid ATR index
-        first_valid = -1
         for i in range(n):
-            if not np.isnan(atr[i]):
-                first_valid = i
-                break
+            if not np.isnan(trend[i]):
+                if direction[i] == -1:  # Bullish
+                    long[i] = trend[i]
+                elif direction[i] == 1:  # Bearish
+                    short[i] = trend[i]
 
-        if first_valid < 0 or first_valid >= n:
-            return supertrend, direction, long_line, short_line
+        logger.debug(f"Supertrend calculated using OpenAlgo ta: period={period}, multiplier={multiplier}")
 
-        # Initialize first valid values
-        # Pine Script: if na(atr[1]) _direction := 1 (first bar is downtrend)
-        final_upper[first_valid] = upper_band[first_valid]
-        final_lower[first_valid] = lower_band[first_valid]
-        direction[first_valid] = 1.0  # downtrend (red in Pine Script)
-        supertrend[first_valid] = final_upper[first_valid]
-        short_line[first_valid] = final_upper[first_valid]
+        return trend, direction, long, short
 
-        # Pine Script logic for subsequent bars
-        for i in range(first_valid + 1, n):
-            # Final lower band: lowerBand > prevLowerBand or close[1] < prevLowerBand ? lowerBand : prevLowerBand
-            if lower_band[i] > final_lower[i-1] or close[i-1] < final_lower[i-1]:
-                final_lower[i] = lower_band[i]
-            else:
-                final_lower[i] = final_lower[i-1]
-
-            # Final upper band: upperBand < prevUpperBand or close[1] > prevUpperBand ? upperBand : prevUpperBand
-            if upper_band[i] < final_upper[i-1] or close[i-1] > final_upper[i-1]:
-                final_upper[i] = upper_band[i]
-            else:
-                final_upper[i] = final_upper[i-1]
-
-            # Direction logic (Pine Script)
-            # if prevSuperTrend == prevUpperBand
-            #     _direction := close > upperBand ? -1 : 1
-            # else
-            #     _direction := close < lowerBand ? 1 : -1
-            if supertrend[i-1] == final_upper[i-1]:
-                # Previous was upper band (downtrend)
-                if close[i] > final_upper[i]:
-                    direction[i] = -1.0  # Change to uptrend (green)
-                else:
-                    direction[i] = 1.0   # Continue downtrend (red)
-            else:
-                # Previous was lower band (uptrend)
-                if close[i] < final_lower[i]:
-                    direction[i] = 1.0   # Change to downtrend (red)
-                else:
-                    direction[i] = -1.0  # Continue uptrend (green)
-
-            # Supertrend assignment: _direction == -1 ? lowerBand : upperBand
-            if direction[i] == -1.0:  # uptrend (green)
-                supertrend[i] = final_lower[i]
-                long_line[i] = final_lower[i]
-            else:  # downtrend (red)
-                supertrend[i] = final_upper[i]
-                short_line[i] = final_upper[i]
-
-        logger.debug(f"Supertrend calculated: period={period}, multiplier={multiplier}")
-
-        return supertrend, direction, long_line, short_line
-
+    except ImportError:
+        logger.error("OpenAlgo library not installed. Please install with: pip install openalgo")
+        n = len(close)
+        nan_array = np.full(n, np.nan)
+        return nan_array, np.zeros(n, dtype=np.int32), nan_array, nan_array
     except Exception as e:
         logger.error(f"Error calculating Supertrend: {e}", exc_info=True)
-        nan_array = np.full(len(close), np.nan)
-        return nan_array, nan_array, nan_array, nan_array
+        n = len(close) if hasattr(close, '__len__') else 0
+        nan_array = np.full(n, np.nan)
+        return nan_array, np.zeros(n, dtype=np.int32), nan_array, nan_array
 
 
 def get_supertrend_signal(direction):
     """
     Get current Supertrend signal
 
-    Direction convention (matching Pine Script):
+    Direction convention (matching Pine Script/TradingView):
+         0 = No signal (warmup period) -> NEUTRAL
         -1 = Bullish (Up direction, green) -> BUY signal
          1 = Bearish (Down direction, red) -> SELL signal
 
@@ -154,12 +109,14 @@ def get_supertrend_signal(direction):
 
     current_dir = direction[-1]
 
-    if np.isnan(current_dir):
+    if current_dir == 0:  # No signal (warmup period)
         return 'NEUTRAL'
-    elif current_dir == -1:  # Bullish (Pine: direction < 0)
+    elif current_dir == -1:  # Bullish
         return 'BUY'
-    else:  # Bearish (Pine: direction > 0, i.e., direction == 1)
+    elif current_dir == 1:  # Bearish
         return 'SELL'
+    else:
+        return 'NEUTRAL'
 
 
 def calculate_spread_supertrend(leg_prices_dict, high_col='high', low_col='low', close_col='close',
@@ -179,6 +136,8 @@ def calculate_spread_supertrend(leg_prices_dict, high_col='high', low_col='low',
         Dict with spread OHLC and Supertrend data
     """
     try:
+        from openalgo import ta
+
         if not leg_prices_dict:
             logger.error("No leg prices provided")
             return None
@@ -198,23 +157,30 @@ def calculate_spread_supertrend(leg_prices_dict, high_col='high', low_col='low',
                 combined_low += df[low_col]
                 combined_close += df[close_col]
 
-        # Calculate Supertrend on combined spread
-        trend, direction, long_line, short_line = calculate_supertrend(
-            combined_high.values,
-            combined_low.values,
-            combined_close.values,
-            period=period,
-            multiplier=multiplier
+        # Create spread DataFrame
+        spread_df = pd.DataFrame({
+            'high': combined_high,
+            'low': combined_low,
+            'close': combined_close
+        })
+
+        # Calculate Supertrend using OpenAlgo
+        spread_df['supertrend'], spread_df['direction'] = ta.supertrend(
+            spread_df['high'], spread_df['low'], spread_df['close'],
+            period=period, multiplier=multiplier
         )
+
+        # Convert direction NaN to 0
+        direction = spread_df['direction'].fillna(0).astype(int).values
 
         return {
             'high': combined_high,
             'low': combined_low,
             'close': combined_close,
-            'supertrend': trend,
+            'supertrend': spread_df['supertrend'].values,
             'direction': direction,
-            'long': long_line,
-            'short': short_line,
+            'long': np.where(direction == -1, spread_df['supertrend'].values, np.nan),
+            'short': np.where(direction == 1, spread_df['supertrend'].values, np.nan),
             'signal': get_supertrend_signal(direction)
         }
 

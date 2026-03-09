@@ -19,12 +19,30 @@ from flask_session import Session
 from pythonjsonlogger import jsonlogger
 from config import config
 
-db = SQLAlchemy()
+# expire_on_commit=False prevents SQLAlchemy from expiring all attributes after commit
+# Without this, every attribute access after commit triggers a lazy-load query
+# With PostgreSQL, each lazy-load is a TCP round-trip (~1-5ms)
+db = SQLAlchemy(session_options={'expire_on_commit': False})
 login_manager = LoginManager()
 migrate = Migrate()
 csrf = CSRFProtect()
 sess = Session()
 limiter = None
+_registration_cache = {}  # Cached result for registration check (single-user app)
+
+# Enable WAL mode for ALL SQLite connections (class-level, fires for every connection)
+# WAL allows concurrent reads during writes - prevents 504 timeouts
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
+
+@event.listens_for(Engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, connection_record):
+    import sqlite3
+    if isinstance(dbapi_connection, sqlite3.Connection):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")  # 30s timeout for background service contention
+        cursor.close()
 
 def setup_logging(app):
     """Set up centralized logging with JSON format"""
@@ -140,6 +158,14 @@ def create_app(config_name=None):
     with app.app_context():
         from app import models
         db.create_all()
+
+        # Verify WAL mode is active (should print "wal" on startup)
+        if 'sqlite' in app.config.get('SQLALCHEMY_DATABASE_URI', ''):
+            from sqlalchemy import text
+            result = db.session.execute(text("PRAGMA journal_mode"))
+            mode = result.scalar()
+            print(f"[SQLite] Journal mode: {mode}", flush=True)
+            db.session.rollback()  # Don't leave open transaction
     
     # Initialize rate limiter
     from app.utils.rate_limiter import init_rate_limiter
@@ -203,12 +229,15 @@ def create_app(config_name=None):
     app.register_blueprint(api_bp, url_prefix='/api')
     app.register_blueprint(tradingview_bp)  # url_prefix defined in blueprint (/tradingview)
 
-    # Context processor for global template variables
+    # Context processor for global template variables (cached - single-user app)
     @app.context_processor
     def inject_registration_status():
-        """Make registration_available variable available to all templates"""
-        from app.models import User
-        return dict(registration_available=(User.query.count() == 0))
+        """Make registration_available variable available to all templates.
+        Cached in-memory since this is a single-user app - value only changes on registration."""
+        if 'available' not in _registration_cache:
+            from app.models import User
+            _registration_cache['available'] = (User.query.count() == 0)
+        return dict(registration_available=_registration_cache['available'])
 
     # CSRF error handler - redirects to login with message when session expires
     @app.errorhandler(CSRFError)
@@ -246,6 +275,7 @@ def create_app(config_name=None):
 
     # Initialize Supertrend exit monitoring service
     from app.utils.supertrend_exit_service import supertrend_exit_service
+    supertrend_exit_service.set_flask_app(app)
     supertrend_exit_service.start_service()
     app.logger.debug('Supertrend exit monitoring service started', extra={'event': 'supertrend_exit_init'})
 

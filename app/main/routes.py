@@ -4,7 +4,8 @@ from app.main import main_bp
 from app.models import TradingAccount, ActivityLog, User
 from openalgo import api
 from datetime import datetime
-from sqlalchemy import desc
+from sqlalchemy import desc, func, case, and_, or_
+from sqlalchemy.orm import joinedload
 from app import db
 from app.utils.time_utils import format_timestamp_to_ist
 import json
@@ -45,49 +46,60 @@ def dashboard():
     if not accounts:
         return redirect(url_for('accounts.add'))
 
-    # OPTIMIZATION: Fetch ALL executions for user's strategies in ONE query
-    # This replaces 90+ individual queries with just 1
-    all_executions = []
-    if strategy_ids:
-        all_executions = StrategyExecution.query.filter(
-            StrategyExecution.strategy_id.in_(strategy_ids)
-        ).all()
-
-    # Pre-calculate P&L and position counts in Python (much faster than N queries)
-    # Group executions by strategy_id
-    executions_by_strategy = defaultdict(list)
-    for e in all_executions:
-        executions_by_strategy[e.strategy_id].append(e)
-
-    # Calculate P&L per strategy
+    # OPTIMIZATION: Use SQL aggregation instead of loading all executions into Python.
+    # Loading 1000+ ORM objects over TCP is slow with PostgreSQL (~500ms-1s).
+    # SQL aggregation returns a few rows and PostgreSQL does the heavy lifting (~5ms).
     strategy_pnl = {}
-    for strategy_id, execs in executions_by_strategy.items():
-        realized = 0.0
-        unrealized = 0.0
-        for e in execs:
-            if e.status in ['error', 'failed']:
-                continue
-            if hasattr(e, 'broker_order_status') and e.broker_order_status in ['rejected', 'cancelled']:
-                continue
-            if e.realized_pnl:
-                realized += e.realized_pnl
-            if e.status == 'entered' and e.unrealized_pnl:
-                unrealized += e.unrealized_pnl
-        strategy_pnl[strategy_id] = {
-            'realized': realized,
-            'unrealized': unrealized,
-            'total': realized + unrealized
-        }
+    today_pnl = 0
 
-    # Calculate today's P&L
-    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-    today_pnl = sum(
-        e.realized_pnl or 0
-        for e in all_executions
-        if e.created_at and e.created_at >= today_start
-        and e.realized_pnl and e.status != 'failed'
-        and not (hasattr(e, 'broker_order_status') and e.broker_order_status in ['rejected', 'cancelled'])
-    )
+    if strategy_ids:
+        # Query 1: Per-strategy P&L via SQL SUM/GROUP BY (returns N rows for N strategies)
+        pnl_filter = and_(
+            StrategyExecution.status.notin_(['error', 'failed']),
+            or_(
+                StrategyExecution.broker_order_status.is_(None),
+                StrategyExecution.broker_order_status.notin_(['rejected', 'cancelled'])
+            )
+        )
+        pnl_rows = db.session.query(
+            StrategyExecution.strategy_id,
+            func.coalesce(func.sum(case(
+                (pnl_filter, StrategyExecution.realized_pnl),
+                else_=None
+            )), 0).label('realized'),
+            func.coalesce(func.sum(case(
+                (and_(pnl_filter, StrategyExecution.status == 'entered'),
+                 StrategyExecution.unrealized_pnl),
+                else_=None
+            )), 0).label('unrealized')
+        ).filter(
+            StrategyExecution.strategy_id.in_(strategy_ids)
+        ).group_by(StrategyExecution.strategy_id).all()
+
+        for row in pnl_rows:
+            realized = float(row.realized or 0)
+            unrealized = float(row.unrealized or 0)
+            strategy_pnl[row.strategy_id] = {
+                'realized': realized,
+                'unrealized': unrealized,
+                'total': realized + unrealized
+            }
+
+        # Query 2: Today's realized P&L via SQL SUM (returns 1 scalar)
+        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        today_pnl_result = db.session.query(
+            func.coalesce(func.sum(StrategyExecution.realized_pnl), 0)
+        ).filter(
+            StrategyExecution.strategy_id.in_(strategy_ids),
+            StrategyExecution.created_at >= today_start,
+            StrategyExecution.realized_pnl.isnot(None),
+            StrategyExecution.status != 'failed',
+            or_(
+                StrategyExecution.broker_order_status.is_(None),
+                StrategyExecution.broker_order_status.notin_(['rejected', 'cancelled'])
+            )
+        ).scalar()
+        today_pnl = float(today_pnl_result or 0)
 
     # Get active strategy count
     active_strategies = [s for s in strategies if s.is_active]
@@ -127,11 +139,22 @@ def dashboard():
             'connection_status': account.connection_status
         })
 
-    # Pre-calculate open positions by (strategy_id, account_id) - avoids N*M queries
+    # Query 3: Open position counts via SQL GROUP BY (returns few rows, not 1000+)
     open_positions_map = defaultdict(int)
-    for e in all_executions:
-        if e.status == 'entered':
-            open_positions_map[(e.strategy_id, e.account_id)] += 1
+    if strategy_ids:
+        open_pos_rows = db.session.query(
+            StrategyExecution.strategy_id,
+            StrategyExecution.account_id,
+            func.count(StrategyExecution.id)
+        ).filter(
+            StrategyExecution.strategy_id.in_(strategy_ids),
+            StrategyExecution.status == 'entered'
+        ).group_by(
+            StrategyExecution.strategy_id,
+            StrategyExecution.account_id
+        ).all()
+        for row in open_pos_rows:
+            open_positions_map[(row[0], row[1])] = row[2]
 
     # Create mapping of account_id -> list of active strategy names (only with open positions)
     account_strategies = {}
@@ -152,11 +175,10 @@ def dashboard():
     # Calculate overall summary statistics
     total_active_accounts = len(accounts)
 
-    # Count strategies with non-zero open positions (use pre-calculated data)
+    # Derive per-strategy open position counts from the grouped data above
     open_positions_by_strategy = defaultdict(int)
-    for e in all_executions:
-        if e.status == 'entered':
-            open_positions_by_strategy[e.strategy_id] += 1
+    for (strategy_id, account_id), count in open_positions_map.items():
+        open_positions_by_strategy[strategy_id] += count
 
     strategies_with_positions = sum(1 for s in strategies if open_positions_by_strategy.get(s.id, 0) > 0)
 
@@ -220,7 +242,10 @@ def account_positions():
 
     for account in accounts:
         # Get all strategies with open positions for this account
-        open_executions = StrategyExecution.query.filter_by(
+        # Eager load strategy to avoid N+1 queries (each execution.strategy triggers a query)
+        open_executions = StrategyExecution.query.options(
+            joinedload(StrategyExecution.strategy)
+        ).filter_by(
             account_id=account.id,
             status='entered'
         ).join(Strategy).filter(
@@ -293,7 +318,7 @@ def close_account_positions(account_id):
     """Close all open positions for a specific account - PARALLEL EXECUTION
 
     Uses the same robust logic as strategy close-all:
-    - Parallel execution with staggered delays
+    - Parallel execution across accounts
     - Freeze quantity handling
     - Retry logic for failed API calls
     - Proper P&L calculation from exit prices
@@ -302,7 +327,9 @@ def close_account_positions(account_id):
     from app.models import Strategy, StrategyExecution, StrategyLeg
     from app.utils.openalgo_client import ExtendedOpenAlgoAPI
     from app.utils.freeze_quantity_handler import place_order_with_freeze_check
-    from app import create_app
+
+    # Capture app reference before spawning threads
+    app = current_app._get_current_object()
 
     # Verify account ownership
     account = TradingAccount.query.filter_by(
@@ -345,46 +372,89 @@ def close_account_positions(account_id):
         """Worker function to close a single position in parallel"""
         import time as time_module
 
-        # Add staggered delay based on thread index to prevent race conditions
-        delay = thread_index * 0.3
-        if delay > 0:
-            time_module.sleep(delay)
-
-        # Create Flask app context for this thread
-        app = create_app()
-
         with app.app_context():
             try:
-                # Get fresh execution from database
-                exec_to_close = StrategyExecution.query.get(execution.id)
+                exec_id = execution.id
+                exec_symbol = execution.symbol
+
+                # ATOMIC: Row-level lock to prevent concurrent exit attempts
+                exec_to_close = StrategyExecution.query.with_for_update(nowait=False).get(exec_id)
                 if not exec_to_close:
+                    print(f"[ACCOUNT CLOSE] SKIP: exec_id={exec_id} not found", flush=True)
                     with results_lock:
                         results.append({
-                            'symbol': execution.symbol,
+                            'symbol': exec_symbol,
                             'status': 'error',
                             'error': 'Position not found'
                         })
                     return
 
-                leg = StrategyLeg.query.get(exec_to_close.leg_id)
-                if not leg:
+                # DUPLICATE GUARD: Check if exit already placed
+                if exec_to_close.exit_order_id:
+                    print(f"[ACCOUNT CLOSE] SKIP DUPLICATE: exec_id={exec_id} ({exec_to_close.symbol}) exit_order_id={exec_to_close.exit_order_id}", flush=True)
+                    db.session.rollback()  # Release row lock
                     with results_lock:
                         results.append({
-                            'symbol': execution.symbol,
+                            'symbol': exec_to_close.symbol,
+                            'status': 'skipped',
+                            'error': 'Exit already placed'
+                        })
+                    return
+                if exec_to_close.status != 'entered':
+                    print(f"[ACCOUNT CLOSE] SKIP: exec_id={exec_id} ({exec_to_close.symbol}) status={exec_to_close.status}, not 'entered'", flush=True)
+                    db.session.rollback()  # Release row lock
+                    with results_lock:
+                        results.append({
+                            'symbol': exec_to_close.symbol,
+                            'status': 'skipped',
+                            'error': f'Status is {exec_to_close.status}'
+                        })
+                    return
+                if not exec_to_close.quantity or exec_to_close.quantity <= 0:
+                    print(f"[ACCOUNT CLOSE] SKIP: exec_id={exec_id} ({exec_to_close.symbol}) quantity={exec_to_close.quantity}, marking as exited", flush=True)
+                    exec_to_close.status = 'exited'
+                    exec_to_close.exit_reason = 'account_close_all_no_quantity'
+                    exec_to_close.exit_time = datetime.utcnow()
+                    db.session.commit()
+                    with results_lock:
+                        results.append({
+                            'symbol': exec_to_close.symbol,
+                            'status': 'skipped',
+                            'error': 'No quantity'
+                        })
+                    return
+
+                leg = StrategyLeg.query.get(exec_to_close.leg_id)
+                if not leg:
+                    print(f"[ACCOUNT CLOSE] SKIP: exec_id={exec_id} leg not found", flush=True)
+                    db.session.rollback()
+                    with results_lock:
+                        results.append({
+                            'symbol': exec_symbol,
                             'status': 'error',
                             'error': 'Leg not found'
                         })
                     return
 
-                # Get strategy for product type - prefer execution's product first
+                # Get strategy for product type
                 strategy = Strategy.query.get(exec_to_close.strategy_id)
-                # Use execution.product first (preserves original entry product type),
-                # then strategy.product_order_type, then default to MIS
                 product_type = exec_to_close.product or (strategy.product_order_type if strategy else None) or 'MIS'
-                current_app.logger.debug(f"[EXIT PRODUCT] execution.product='{exec_to_close.product}', strategy.product_order_type='{strategy.product_order_type if strategy else None}', using='{product_type}'")
+
+                # CLAIM: Mark as exit_pending BEFORE placing order
+                close_symbol = exec_to_close.symbol
+                close_exchange = exec_to_close.exchange
+                close_quantity = exec_to_close.quantity
+                close_entry_price = exec_to_close.entry_price
+                close_account_id = exec_to_close.account_id
+
+                exec_to_close.status = 'exit_pending'
+                exec_to_close.exit_reason = 'account_close_all'
+                exec_to_close.exit_time = datetime.utcnow()
+                db.session.commit()  # Commit to claim this execution
+                print(f"[ACCOUNT CLOSE] CLAIMED: exec_id={exec_id}, symbol={close_symbol}", flush=True)
 
                 # Initialize client
-                acct = TradingAccount.query.get(exec_to_close.account_id)
+                acct = TradingAccount.query.get(close_account_id)
                 client = ExtendedOpenAlgoAPI(
                     api_key=acct.get_api_key(),
                     host=acct.host_url
@@ -393,7 +463,7 @@ def close_account_positions(account_id):
                 # Determine exit action (opposite of entry)
                 exit_action = 'SELL' if leg.action == 'BUY' else 'BUY'
 
-                current_app.logger.debug(f"[THREAD {thread_index}] Closing: {exit_action} {exec_to_close.quantity} {exec_to_close.symbol}")
+                print(f"[ACCOUNT CLOSE] PLACING: {exit_action} {close_quantity} {close_symbol} on {acct.account_name}", flush=True)
 
                 # Place close order with freeze-aware placement and retry logic
                 max_retries = 3
@@ -406,67 +476,88 @@ def close_account_positions(account_id):
                             client=client,
                             user_id=user_id,
                             strategy=strategy.name if strategy else 'AccountClose',
-                            symbol=exec_to_close.symbol,
-                            exchange=exec_to_close.exchange,
+                            symbol=close_symbol,
+                            exchange=close_exchange,
                             action=exit_action,
-                            quantity=exec_to_close.quantity,
+                            quantity=close_quantity,
                             price_type='MARKET',
                             product=product_type
                         )
                         if response and isinstance(response, dict):
                             break
                     except Exception as api_error:
-                        current_app.logger.warning(f"[RETRY] Attempt {attempt + 1}/{max_retries} failed: {api_error}")
+                        print(f"[ACCOUNT CLOSE] RETRY: exec_id={exec_id}, attempt {attempt + 1}/{max_retries}, error={api_error}", flush=True)
                         if attempt < max_retries - 1:
                             time_module.sleep(retry_delay)
                             retry_delay *= 2
                         else:
                             response = {'status': 'error', 'message': f'API error after {max_retries} retries'}
 
+                print(f"[ACCOUNT CLOSE] RESPONSE: exec_id={exec_id}, response={response}", flush=True)
+
                 if response and response.get('status') == 'success':
+                    order_id = response.get('orderid')
                     # Update execution record
-                    exec_to_close.status = 'exited'
-                    exec_to_close.exit_order_id = response.get('orderid')
-                    exec_to_close.exit_time = datetime.utcnow()
-                    exec_to_close.exit_reason = 'account_close_all'
-                    exec_to_close.broker_order_status = 'complete'
+                    exec_to_close = StrategyExecution.query.get(exec_id)
+                    if exec_to_close:
+                        exec_to_close.status = 'exited'
+                        exec_to_close.exit_order_id = order_id
+                        exec_to_close.broker_order_status = 'complete'
 
-                    # Fetch exit price
-                    try:
-                        quote = client.quotes(symbol=exec_to_close.symbol, exchange=exec_to_close.exchange)
-                        exec_to_close.exit_price = float(quote.get('data', {}).get('ltp', 0))
-                    except Exception:
-                        exec_to_close.exit_price = exec_to_close.entry_price
+                        # Fetch exit price
+                        try:
+                            quote = client.quotes(symbol=close_symbol, exchange=close_exchange)
+                            exec_to_close.exit_price = float(quote.get('data', {}).get('ltp', 0))
+                        except Exception:
+                            exec_to_close.exit_price = close_entry_price
 
-                    # Calculate realized P&L
-                    if leg.action == 'BUY':
-                        exec_to_close.realized_pnl = (exec_to_close.exit_price - exec_to_close.entry_price) * exec_to_close.quantity
-                    else:
-                        exec_to_close.realized_pnl = (exec_to_close.entry_price - exec_to_close.exit_price) * exec_to_close.quantity
+                        # Calculate realized P&L
+                        if leg.action == 'BUY':
+                            exec_to_close.realized_pnl = (exec_to_close.exit_price - close_entry_price) * close_quantity
+                        else:
+                            exec_to_close.realized_pnl = (close_entry_price - exec_to_close.exit_price) * close_quantity
 
                     db.session.commit()
-
-                    current_app.logger.debug(f"[THREAD {thread_index}] SUCCESS: {exec_to_close.symbol}, P&L: {exec_to_close.realized_pnl:.2f}")
+                    pnl = exec_to_close.realized_pnl if exec_to_close else 0
+                    print(f"[ACCOUNT CLOSE] SUCCESS: exec_id={exec_id}, order_id={order_id}, symbol={close_symbol}, pnl={pnl:.2f}", flush=True)
 
                     with results_lock:
                         results.append({
-                            'symbol': exec_to_close.symbol,
+                            'symbol': close_symbol,
                             'status': 'success',
-                            'pnl': exec_to_close.realized_pnl
+                            'pnl': pnl
                         })
                 else:
                     error_msg = response.get('message', 'Unknown error') if response else 'No response'
-                    current_app.logger.error(f"[THREAD {thread_index}] FAILED: {exec_to_close.symbol}: {error_msg}")
+                    print(f"[ACCOUNT CLOSE] FAILED: exec_id={exec_id}, symbol={close_symbol}, error={error_msg}", flush=True)
+                    # Revert to entered for potential retry
+                    exec_to_close = StrategyExecution.query.get(exec_id)
+                    if exec_to_close and exec_to_close.status == 'exit_pending' and not exec_to_close.exit_order_id:
+                        exec_to_close.status = 'entered'
+                        exec_to_close.exit_reason = None
+                        exec_to_close.exit_time = None
+                        db.session.commit()
+                        print(f"[ACCOUNT CLOSE] REVERTED: exec_id={exec_id} back to 'entered'", flush=True)
 
                     with results_lock:
                         results.append({
-                            'symbol': exec_to_close.symbol,
+                            'symbol': close_symbol,
                             'status': 'failed',
                             'error': error_msg
                         })
 
             except Exception as e:
-                current_app.logger.error(f"[THREAD {thread_index}] ERROR: {execution.symbol}: {str(e)}", exc_info=True)
+                print(f"[ACCOUNT CLOSE] ERROR: exec_id={execution.id}, symbol={execution.symbol}, exception={str(e)}", flush=True)
+                # Try to revert on exception
+                try:
+                    exec_to_close = StrategyExecution.query.get(execution.id)
+                    if exec_to_close and exec_to_close.status == 'exit_pending' and not exec_to_close.exit_order_id:
+                        exec_to_close.status = 'entered'
+                        exec_to_close.exit_reason = None
+                        exec_to_close.exit_time = None
+                        db.session.commit()
+                except Exception:
+                    pass
                 with results_lock:
                     results.append({
                         'symbol': execution.symbol,

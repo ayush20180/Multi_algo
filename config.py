@@ -20,6 +20,10 @@ def get_database_uri():
             absolute_path = os.path.join(BASE_DIR, relative_path)
             return f'sqlite:///{absolute_path}'
 
+    # Use psycopg v3 driver for PostgreSQL (faster, async-capable)
+    if db_url.startswith('postgresql://'):
+        db_url = db_url.replace('postgresql://', 'postgresql+psycopg://', 1)
+
     return db_url
 
 class Config:
@@ -27,14 +31,26 @@ class Config:
     SQLALCHEMY_DATABASE_URI = get_database_uri()
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
-    # SQLite-specific settings for handling locks
-    SQLALCHEMY_ENGINE_OPTIONS = {
-        'connect_args': {
-            'timeout': 30  # Wait up to 30 seconds for locks to clear
-        },
-        'pool_pre_ping': True,  # Verify connections before using
-        'pool_recycle': 3600,   # Recycle connections every hour
-    }
+    # Database engine options - conditional based on backend
+    _db_uri = get_database_uri()
+    if _db_uri.startswith('sqlite'):
+        SQLALCHEMY_ENGINE_OPTIONS = {
+            'connect_args': {
+                'timeout': 30  # 30 seconds lock wait for concurrent background services
+            },
+            'pool_pre_ping': True,
+            'pool_recycle': 3600,
+        }
+    else:
+        # PostgreSQL or other databases - tuned for single-user app
+        SQLALCHEMY_ENGINE_OPTIONS = {
+            'pool_pre_ping': True,
+            'pool_recycle': 3600,
+            'pool_size': 5,
+            'max_overflow': 10,
+            'pool_timeout': 10,
+        }
+
     
     # Session configuration
     SESSION_TYPE = os.environ.get('SESSION_TYPE') or 'filesystem'

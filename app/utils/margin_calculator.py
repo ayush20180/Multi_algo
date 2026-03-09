@@ -432,14 +432,27 @@ class MarginCalculator:
                 logger.warning(f"[MARGIN DEBUG] API call failed, status: {response.get('status')}, message: {response.get('message')}")
                 # Fallback to cached data if available
                 if account.last_funds_data:
-                    fallback_margin = account.last_funds_data.get('totalcash', 0)
-                    logger.debug(f"[MARGIN DEBUG] Using fallback margin from last_funds_data: ₹{fallback_margin:,.2f}")
+                    available_cash = float(account.last_funds_data.get('availablecash', 0))
+                    # availablecash is already net of used margin from broker
+                    fallback_margin = available_cash
+                    logger.debug(f"[MARGIN DEBUG] Using fallback margin from last_funds_data: ₹{fallback_margin:,.2f} (availablecash={available_cash:,.2f})")
                     return fallback_margin
+                # Fallback to existing tracker if available
+                if tracker and tracker.free_margin is not None:
+                    logger.debug(f"[MARGIN DEBUG] Using existing tracker free_margin: ₹{tracker.free_margin:,.2f}")
+                    return tracker.free_margin
                 logger.warning(f"[MARGIN DEBUG] No fallback data available, returning 0")
                 return 0
 
         except Exception as e:
             logger.error(f"[MARGIN DEBUG] Error fetching available margin: {e}", exc_info=True)
+            # Try fallback to cached data on exception
+            if account.last_funds_data:
+                available_cash = float(account.last_funds_data.get('availablecash', 0))
+                # availablecash is already net of used margin from broker
+                fallback_margin = available_cash
+                logger.debug(f"[MARGIN DEBUG] Exception fallback margin: ₹{fallback_margin:,.2f}")
+                return fallback_margin
             return 0
 
     def get_cash_margin(self, account: TradingAccount, force_refresh: bool = True) -> float:
@@ -454,7 +467,7 @@ class MarginCalculator:
             force_refresh: If True, always fetch fresh data from API
 
         Returns:
-            Cash margin amount (availablecash from API)
+            Cash margin amount (availablecash - collateral from API)
         """
         try:
             logger.debug(f"[CASH MARGIN] Getting cash margin for account: {account.account_name}")
@@ -469,15 +482,21 @@ class MarginCalculator:
 
             if response.get('status') == 'success':
                 funds_data = response.get('data', {})
-                # Get availablecash - this is pure cash without collateral
-                cash_margin = float(funds_data.get('availablecash', 0))
-                logger.debug(f"[CASH MARGIN] Cash margin for {account.account_name}: {cash_margin:,.2f}")
+                # Margin eats from collateral first, then cash
+                available_cash = float(funds_data.get('availablecash', 0))
+                collateral = float(funds_data.get('collateral', 0))
+                used_margin = float(funds_data.get('utiliseddebits', 0))
+                cash_margin = available_cash - max(0, collateral - used_margin)
+                logger.debug(f"[CASH MARGIN] Cash margin for {account.account_name}: {cash_margin:,.2f} (availablecash={available_cash:,.2f} - collateral={collateral:,.2f} - utiliseddebits={used_margin:,.2f})")
                 return cash_margin
             else:
                 logger.warning(f"[CASH MARGIN] API call failed, using cached data")
                 # Fallback to cached data
                 if account.last_funds_data:
-                    cash_margin = float(account.last_funds_data.get('availablecash', 0))
+                    available_cash = float(account.last_funds_data.get('availablecash', 0))
+                    collateral = float(account.last_funds_data.get('collateral', 0))
+                    used_margin = float(account.last_funds_data.get('utiliseddebits', 0))
+                    cash_margin = available_cash - max(0, collateral - used_margin)
                     logger.debug(f"[CASH MARGIN] Using cached cash margin: {cash_margin:,.2f}")
                     return cash_margin
                 return 0

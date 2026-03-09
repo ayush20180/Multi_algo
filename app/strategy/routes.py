@@ -1,4 +1,4 @@
-from flask import render_template, request, jsonify, flash, redirect, url_for
+from flask import render_template, request, jsonify, flash, redirect, url_for, current_app
 from flask_login import login_required, current_user
 from app import db
 from app.strategy import strategy_bp
@@ -243,6 +243,15 @@ def builder(strategy_id=None):
                             'message': f'Safety limit exceeded: Maximum {MAX_LOTS} lots allowed per leg in Fixed Lot Size mode. Leg {leg_number} has {lots} lots.'
                         }), 400
 
+                # Validate limit price for LIMIT orders
+                order_type = leg_data.get('order_type', 'MARKET')
+                limit_price = leg_data.get('limit_price')
+                if order_type == 'LIMIT' and (not limit_price or float(limit_price) <= 0):
+                    return jsonify({
+                        'status': 'error',
+                        'message': f'Limit price is required for Leg {leg_number}. Please set a valid price greater than 0.'
+                    }), 400
+
                 # Log the received data for debugging
                 logger.debug(f"Saving leg {leg_number}: instrument={leg_data.get('instrument')}, "
                            f"lots={lots}, quantity={leg_data.get('quantity')}")
@@ -326,7 +335,9 @@ def builder(strategy_id=None):
 @login_required
 @api_rate_limit()
 def execute_strategy(strategy_id):
-    """Execute a strategy across selected accounts"""
+    """Execute a strategy across selected accounts (async - returns immediately)"""
+    import threading
+
     try:
         strategy = Strategy.query.filter_by(
             id=strategy_id,
@@ -363,6 +374,17 @@ def execute_strategy(strategy_id):
                 'message': 'No accounts selected for strategy'
             }), 400
 
+        # Guard against duplicate execution - check for pending executions
+        pending_count = StrategyExecution.query.filter_by(
+            strategy_id=strategy_id,
+            status='pending'
+        ).count()
+        if pending_count > 0:
+            return jsonify({
+                'status': 'warning',
+                'message': f'Strategy already has {pending_count} pending order(s). Wait for them to complete before executing again.'
+            }), 400
+
         logger.debug(f"Executing strategy {strategy_id} ({strategy.name}): {len(unexecuted_legs)} unexecuted legs out of {leg_count} total")
 
         # Check if risk profile is set to fixed lot size
@@ -387,77 +409,70 @@ def execute_strategy(strategy_id):
                 }), 400
             use_margin_calc = False
             logger.debug(f"[EXEC DEBUG] Strategy {strategy_id}: Risk profile is 'Fixed Lot Size', using explicit lot sizes")
-            for leg in unexecuted_legs:
-                logger.debug(f"[EXEC DEBUG] Leg {leg.leg_number}: {leg.instrument} {leg.action} - {leg.lots} lots")
         else:
             # Margin-based profiles: use MarginCalculator
             use_margin_calc = True
             logger.debug(f"[EXEC DEBUG] Strategy {strategy_id}: Using MarginCalculator with risk profile '{strategy.risk_profile}'")
-            for leg in unexecuted_legs:
-                logger.debug(f"[EXEC DEBUG] Leg {leg.leg_number}: {leg.instrument} {leg.action} - lots will be calculated dynamically")
 
-        # Initialize strategy executor
-        logger.debug(f"[EXEC DEBUG] Initializing StrategyExecutor...")
-        executor = StrategyExecutor(strategy, use_margin_calculator=use_margin_calc)
+        # Capture values for background thread
+        app = current_app._get_current_object()
+        captured_strategy_id = strategy_id
+        captured_use_margin_calc = use_margin_calc
+        captured_has_trailing_sl = bool(strategy.trailing_sl and strategy.trailing_sl > 0)
+        num_accounts = len(strategy.selected_accounts)
 
-        # CRITICAL: Reset TSL tracking BEFORE execution starts
-        # This prevents stale TSL data from previous trades from triggering exits
-        # TSL State: RESET -> WAITING -> ACTIVE -> TRIGGERED -> EXIT
-        if strategy.trailing_sl and strategy.trailing_sl > 0:
-            logger.debug(f"[TSL STATE] Strategy {strategy.id} ({strategy.name}): RESET - Clearing TSL for new entry")
-            strategy.trailing_sl_active = False
-            strategy.trailing_sl_peak_pnl = 0.0
-            strategy.trailing_sl_initial_stop = None
-            strategy.trailing_sl_trigger_pnl = None
-            strategy.trailing_sl_triggered_at = None
-            strategy.trailing_sl_exit_reason = None
-            db.session.commit()
-            logger.debug(f"[TSL STATE] Strategy {strategy.id} ({strategy.name}): State = WAITING (monitoring for P&L > 0)")
+        def run_execution_async():
+            """Execute strategy in background thread to prevent HTTP timeout"""
+            with app.app_context():
+                try:
+                    # Re-query strategy in fresh session (request session is closed)
+                    strat = Strategy.query.get(captured_strategy_id)
+                    if not strat:
+                        print(f"[ASYNC EXEC] Strategy {captured_strategy_id} not found", flush=True)
+                        return
 
-        # Execute strategy
-        logger.debug(f"[EXEC DEBUG] Executing strategy...")
-        results = executor.execute()
-        logger.debug(f"[EXEC DEBUG] Execution complete. Results count: {len(results)}")
+                    # Reset TSL tracking before execution
+                    if captured_has_trailing_sl:
+                        logger.debug(f"[TSL STATE] Strategy {strat.id} ({strat.name}): RESET - Clearing TSL for new entry")
+                        strat.trailing_sl_active = False
+                        strat.trailing_sl_peak_pnl = 0.0
+                        strat.trailing_sl_initial_stop = None
+                        strat.trailing_sl_trigger_pnl = None
+                        strat.trailing_sl_triggered_at = None
+                        strat.trailing_sl_exit_reason = None
+                        db.session.commit()
 
-        # Count successful, failed, and skipped executions
-        # With Phase 2: 'pending' means order placed successfully, being tracked in background
-        successful = sum(1 for r in results if r.get('status') in ['success', 'pending'])
-        failed = sum(1 for r in results if r.get('status') in ['failed', 'error'])
-        skipped = sum(1 for r in results if r.get('status') == 'skipped')
+                    # Create executor in background thread's own session
+                    executor = StrategyExecutor(strat, use_margin_calculator=captured_use_margin_calc)
 
-        # Determine overall status and message
-        if successful == 0 and skipped > 0:
-            # All orders were skipped
-            overall_status = 'warning'
-            message = f'Strategy execution skipped: Insufficient margin for all {skipped} orders'
-        elif successful == 0 and failed > 0:
-            # All orders failed
-            overall_status = 'error'
-            message = f'Strategy execution failed: All {failed} orders failed'
-        elif successful > 0 and (failed > 0 or skipped > 0):
-            # Mixed results
-            overall_status = 'partial'
-            message = f'Strategy partially executed: {successful} successful, {failed} failed, {skipped} skipped'
-        elif successful > 0:
-            # All successful
-            overall_status = 'success'
-            message = f'Strategy executed successfully: {successful} order(s) placed and being tracked'
-        else:
-            # No orders processed
-            overall_status = 'error'
-            message = 'No orders were processed'
+                    # Execute (this blocks until all threads complete - but that's OK, we're in background)
+                    results = executor.execute()
+
+                    # Log completion
+                    successful = sum(1 for r in results if r.get('status') in ['success', 'pending'])
+                    failed = sum(1 for r in results if r.get('status') in ['failed', 'error'])
+                    skipped = sum(1 for r in results if r.get('status') == 'skipped')
+                    print(f"[ASYNC EXEC DONE] Strategy {captured_strategy_id}: {successful} success, {failed} failed, {skipped} skipped", flush=True)
+                    logger.debug(f"[ASYNC EXEC] Strategy {captured_strategy_id} completed: {successful} success, {failed} failed, {skipped} skipped")
+
+                except Exception as e:
+                    print(f"[ASYNC EXEC ERROR] Strategy {captured_strategy_id}: {e}", flush=True)
+                    logger.error(f"[ASYNC EXEC] Strategy {captured_strategy_id} failed: {e}", exc_info=True)
+
+        # Start execution in background thread - return immediately
+        exec_thread = threading.Thread(
+            target=run_execution_async,
+            daemon=True,
+            name=f"StrategyExec-{strategy_id}"
+        )
+        exec_thread.start()
 
         return jsonify({
-            'status': overall_status,
-            'message': message,
-            'results': results,
+            'status': 'success',
+            'message': f'Strategy execution started: {len(unexecuted_legs)} leg(s) across {num_accounts} account(s). Positions will appear shortly.',
             'summary': {
                 'total_legs': leg_count,
-                'accounts': len(strategy.selected_accounts),
-                'successful_orders': successful,
-                'failed_orders': failed,
-                'skipped_orders': skipped,
-                'total_attempts': len(results)
+                'accounts': num_accounts
             }
         })
 
@@ -524,12 +539,24 @@ def cancel_leg_orders(strategy_id, leg_id):
         strategy = Strategy.query.filter_by(
             id=strategy_id,
             user_id=current_user.id
-        ).first_or_404()
+        ).first()
+
+        if not strategy:
+            return jsonify({
+                'status': 'error',
+                'message': f'Strategy not found (id={strategy_id})'
+            }), 404
 
         leg = StrategyLeg.query.filter_by(
             id=leg_id,
             strategy_id=strategy_id
-        ).first_or_404()
+        ).first()
+
+        if not leg:
+            return jsonify({
+                'status': 'error',
+                'message': f'Leg not found (id={leg_id}) for strategy {strategy.name}'
+            }), 404
 
         # Get all executions for this leg with status 'pending' (open orders)
         pending_executions = StrategyExecution.query.filter_by(
@@ -671,12 +698,24 @@ def modify_leg_orders(strategy_id, leg_id):
         strategy = Strategy.query.filter_by(
             id=strategy_id,
             user_id=current_user.id
-        ).first_or_404()
+        ).first()
+
+        if not strategy:
+            return jsonify({
+                'status': 'error',
+                'message': f'Strategy not found (id={strategy_id})'
+            }), 404
 
         leg = StrategyLeg.query.filter_by(
             id=leg_id,
             strategy_id=strategy_id
-        ).first_or_404()
+        ).first()
+
+        if not leg:
+            return jsonify({
+                'status': 'error',
+                'message': f'Leg not found (id={leg_id}) for strategy {strategy.name}'
+            }), 404
 
         # Get all executions for this leg with status 'pending' (open orders)
         pending_executions = StrategyExecution.query.filter_by(
@@ -791,12 +830,24 @@ def convert_leg_to_market(strategy_id, leg_id):
         strategy = Strategy.query.filter_by(
             id=strategy_id,
             user_id=current_user.id
-        ).first_or_404()
+        ).first()
+
+        if not strategy:
+            return jsonify({
+                'status': 'error',
+                'message': f'Strategy not found (id={strategy_id})'
+            }), 404
 
         leg = StrategyLeg.query.filter_by(
             id=leg_id,
             strategy_id=strategy_id
-        ).first_or_404()
+        ).first()
+
+        if not leg:
+            return jsonify({
+                'status': 'error',
+                'message': f'Leg not found (id={leg_id}) for strategy {strategy.name}'
+            }), 404
 
         # Get all executions for this leg with status 'pending' (open orders)
         pending_executions = StrategyExecution.query.filter_by(
@@ -872,7 +923,7 @@ def convert_leg_to_market(strategy_id, leg_id):
                     # CRITICAL: Fetch actual execution price from broker
                     # Market orders may execute at different price than original limit
                     import time
-                    time.sleep(0.5)  # Brief delay for order to settle
+                    time.sleep(0.2)  # Brief delay for order to settle
 
                     # Try up to 3 times to get the actual average_price
                     actual_price = None
@@ -1335,8 +1386,8 @@ def strategy_positions(strategy_id):
     # Refresh session after sync
     db.session.expire_all()
 
-    # Get both open AND closed positions (status='entered' or 'exited')
-    # Closed positions will show with quantity=0
+    # Get open and closed positions (exclude pending - unfilled LIMIT orders belong in Orderbook only)
+    # The sync above ensures any just-filled orders are transitioned to 'entered' before this query
     positions = StrategyExecution.query.filter(
         StrategyExecution.strategy_id == strategy_id,
         StrategyExecution.status.in_(['entered', 'exit_pending', 'exited'])
@@ -1396,7 +1447,7 @@ def strategy_positions(strategy_id):
 
     data = []
     for position in positions:
-        # Skip orders that were failed, pending, or have problematic broker status
+        # Skip orders that were failed or have problematic broker status
         # BUT: If position has entry_price, it's filled - include it regardless of status
 
         # If has entry_price, it's definitely filled - include it
@@ -1404,12 +1455,10 @@ def strategy_positions(strategy_id):
 
         if not has_entry_price:
             # Only apply status checks if no entry price
-            if position.status in ['failed', 'pending']:
+            if position.status == 'failed':
                 continue
-            # Skip if broker status indicates order is not successfully filled
-            # 'open' broker status means order placed but not yet filled
-            # 'pending' is legacy (not valid OpenAlgo status) but kept for backward compatibility
-            if hasattr(position, 'broker_order_status') and position.broker_order_status in ['rejected', 'cancelled', 'open', 'pending']:
+            # Skip if broker status indicates order was rejected/cancelled
+            if hasattr(position, 'broker_order_status') and position.broker_order_status in ['rejected', 'cancelled']:
                 continue
 
         # Check if this is a closed position
@@ -1670,7 +1719,9 @@ def close_all_positions(strategy_id):
             }), 400
 
         from app.utils.openalgo_client import ExtendedOpenAlgoAPI
-        from app import create_app
+
+        # Capture app reference before spawning threads
+        app = current_app._get_current_object()
 
         # Thread-safe results collection
         results = []
@@ -1684,21 +1735,8 @@ def close_all_positions(strategy_id):
             - Marks status as exit_pending BEFORE placing order
             - Validates position state before processing
             """
-            import time
-
-            # Add staggered delay based on thread index to prevent OpenAlgo race condition
-            # Each thread waits: index * 300ms (0ms, 300ms, 600ms, 900ms, ...)
-            # This GUARANTEES threads never hit OpenAlgo at the same time
-            delay = thread_index * 0.3
-            if delay > 0:
-                time.sleep(delay)
-                logger.debug(f"[THREAD {thread_index}] Waited {delay:.2f}s to prevent race condition")
-
             # Store position ID - we'll re-fetch with lock inside app context
             position_id = position.id
-
-            # Create Flask app context for this thread
-            app = create_app()
 
             with app.app_context():
                 try:
@@ -1807,19 +1845,20 @@ def close_all_positions(strategy_id):
 
                     logger.debug(f"[THREAD] Close order response for {pos_symbol}: {response}")
 
-                    # Re-fetch position with lock to update order ID
-                    position_to_update = StrategyExecution.query.with_for_update(nowait=False).get(position_id)
+                    # Re-fetch position to update (no lock needed, each thread owns its row)
+                    position_to_update = StrategyExecution.query.get(position_id)
 
                     if response and response.get('status') == 'success':
                         # Get exit order ID from response
                         exit_order_id = response.get('orderid')
 
                         if position_to_update:
-                            # Update with the actual order ID (status already set to exit_pending)
+                            # Update with the actual order ID and mark as EXITED immediately
                             position_to_update.exit_order_id = exit_order_id
-                            position_to_update.broker_order_status = 'open'  # Will be updated by poller
+                            position_to_update.status = 'exited'  # Mark exited immediately, poller updates fill price
+                            position_to_update.broker_order_status = 'complete'
 
-                            # Set preliminary exit price from LTP (will be updated by poller with actual fill price)
+                            # Set preliminary exit price from LTP (poller will update with actual fill price)
                             try:
                                 quote = client.quotes(symbol=pos_symbol, exchange=pos_exchange)
                                 position_to_update.exit_price = float(quote.get('data', {}).get('ltp', 0))
@@ -1827,7 +1866,7 @@ def close_all_positions(strategy_id):
                                 logger.warning(f"[THREAD] Failed to fetch exit price for {pos_symbol}: {quote_error}")
                                 position_to_update.exit_price = pos_entry_price  # Fallback to entry price
 
-                            # Calculate preliminary realized P&L (will be updated by poller with actual fill price)
+                            # Calculate preliminary realized P&L (poller will update with actual fill price)
                             if leg_action == 'BUY':
                                 position_to_update.realized_pnl = (position_to_update.exit_price - pos_entry_price) * pos_quantity
                             else:
@@ -2144,16 +2183,17 @@ def close_individual_position(strategy_id):
 
         logger.debug(f"Close position response for {symbol}: {response}")
 
-        # Re-fetch position with lock to update order ID
-        position = StrategyExecution.query.with_for_update(nowait=False).get(position_id)
+        # Re-fetch position to update
+        position = StrategyExecution.query.get(position_id)
 
         if response and response.get('status') == 'success':
             # Get exit order ID from response
             exit_order_id = response.get('orderid')
 
-            # Update with the actual order ID
+            # Update with the actual order ID and mark as exited immediately
             position.exit_order_id = exit_order_id
-            position.broker_order_status = 'open'  # Will be updated by poller
+            position.status = 'exited'
+            position.broker_order_status = 'complete'
 
             # Set preliminary exit price from LTP (will be updated by poller with actual fill price)
             try:
@@ -2274,7 +2314,9 @@ def close_leg_all_accounts(strategy_id):
             }), 400
 
         from app.utils.openalgo_client import ExtendedOpenAlgoAPI
-        from app import create_app
+
+        # Capture app reference before spawning threads
+        app = current_app._get_current_object()
 
         # Thread-safe results collection
         results = []
@@ -2286,15 +2328,6 @@ def close_leg_all_accounts(strategy_id):
 
             # Store position ID for reloading in this thread's session
             position_id = position.id
-
-            # Add staggered delay to prevent race condition
-            delay = thread_index * 0.3
-            if delay > 0:
-                time.sleep(delay)
-                logger.debug(f"[THREAD {thread_index}] Waited {delay:.2f}s to prevent race condition")
-
-            # Create Flask app context for this thread
-            app = create_app()
 
             with app.app_context():
                 try:
@@ -2436,17 +2469,18 @@ def close_leg_all_accounts(strategy_id):
 
                     logger.debug(f"[THREAD] Close leg order response for {pos_symbol}: {response}")
 
-                    # Re-fetch position with lock to update order ID
-                    position_to_update = StrategyExecution.query.with_for_update(nowait=False).get(position_id)
+                    # Re-fetch position to update
+                    position_to_update = StrategyExecution.query.get(position_id)
 
                     if response and response.get('status') == 'success':
                         # Get exit order ID from response
                         exit_order_id = response.get('orderid')
 
                         if position_to_update:
-                            # Update with the actual order ID (status already set to exit_pending)
+                            # Update with exit order ID and mark as exited immediately
                             position_to_update.exit_order_id = exit_order_id
-                            position_to_update.broker_order_status = 'open'
+                            position_to_update.status = 'exited'
+                            position_to_update.broker_order_status = 'complete'
                             db.session.commit()
 
                             # Add exit order to poller to get actual fill price (same as entry orders)
@@ -2657,9 +2691,9 @@ def get_positions(strategy_id):
             user_id=current_user.id
         ).first_or_404()
 
-        executions = StrategyExecution.query.filter_by(
-            strategy_id=strategy_id,
-            status='entered'
+        executions = StrategyExecution.query.filter(
+            StrategyExecution.strategy_id == strategy_id,
+            StrategyExecution.status.in_(['entered', 'exit_pending'])
         ).all()
 
         # Filter out rejected/cancelled orders
